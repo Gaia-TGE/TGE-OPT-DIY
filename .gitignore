@@ -1,0 +1,5 @@
+*.png
+*.pyc
+*.fits
+*.csv.gz
+.DS_Store
