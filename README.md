@@ -92,6 +92,7 @@ Optional:
 - --chunk-size (default: 1000000)
 - --query-batch-size (default: 2000)
 - --encoding (default: utf-8)
+- --status-column and --status-value (optional pair for filtering local input rows by a numeric status value)
 - --tap-url (default: https://gea.esac.esa.int/tap-server/tap/sync)
 - --gaia-table (default: gaiadr3.total_galactic_extinction_map)
 

@@ -38,6 +38,50 @@ class TestModeSelection:
             gaia_table="gaiadr3.total_galactic_extinction_map"
         )
         validate_args(args)  # Should not raise
+
+    def test_status_filter_requires_column_and_value(self, tmp_csv_file, tmp_output_dir):
+        args = argparse.Namespace(
+            input=tmp_csv_file,
+            l=None, b=None, rad=None,
+            output=tmp_output_dir / "map.fits",
+            max_level=8,
+            min_tracers=50.0,
+            chunk_size=1000,
+            query_batch_size=100,
+            encoding="utf-8",
+            value_column="a0",
+            tracer_column="num_tracers_used",
+            id_column="healpix_id",
+            level_column="healpix_level",
+            status_column="status",
+            status_value=None,
+            tap_url="https://gea.esac.esa.int/tap-server/tap/sync",
+            gaia_table="gaiadr3.total_galactic_extinction_map"
+        )
+        with pytest.raises(ValueError, match="--status-column and --status-value"):
+            validate_args(args)
+
+    def test_status_filter_is_local_only(self, tmp_output_dir):
+        args = argparse.Namespace(
+            input=None,
+            l=180.0, b=30.0, rad=10.0,
+            output=tmp_output_dir / "map.fits",
+            max_level=8,
+            min_tracers=50.0,
+            chunk_size=1000,
+            query_batch_size=100,
+            encoding="utf-8",
+            value_column="a0",
+            tracer_column="num_tracers_used",
+            id_column="healpix_id",
+            level_column="healpix_level",
+            status_column="status",
+            status_value=0,
+            tap_url="https://gea.esac.esa.int/tap-server/tap/sync",
+            gaia_table="gaiadr3.total_galactic_extinction_map"
+        )
+        with pytest.raises(ValueError, match="only be used with local --input"):
+            validate_args(args)
     
     def test_remote_mode_valid(self, tmp_output_dir):
         """Remote mode should require --l, --b, --rad, not --input."""

@@ -1,14 +1,10 @@
-"""Compare a Gaia-archive optimal-resolution table with tge-opt-diy's own
-reconstruction of the same result from the full hierarchical table.
-
-Both downloaded tables use the same native HEALPix id/level convention as
-tge-opt-diy itself, so no coordinate-frame conversion is needed: the two
-maps are built and compared id-for-id.
+"""Run tge-opt-diy on the full Gaia table and compare it with the opt table.
 """
 
 import importlib.util
 from pathlib import Path
-from typing import Iterator
+import subprocess
+import sys
 
 import healpy as hp
 import matplotlib.pyplot as plt
@@ -63,33 +59,6 @@ def load_optimal_map() -> np.ndarray:
     return full_map
 
 
-def iter_full_table_chunks() -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
-    """Yield valid full-table rows in chunks without loading the whole file."""
-    with tge_opt.open_text_input(FULL_TABLE_PATH, encoding="utf-8") as stream:
-        columns = tge_opt.read_table_header(stream)
-        reader = pd.read_csv(
-            stream,
-            comment="#",
-            header=None,
-            names=columns,
-            usecols=["status", "healpix_level", "healpix_id", "a0_median", "num_tracers_used"],
-            chunksize=100_000,
-            low_memory=False,
-        )
-
-        for table in reader:
-            good = table["status"] == GOOD_STATUS
-            if not good.any():
-                continue
-
-            yield (
-                table.loc[good, "healpix_level"].to_numpy(dtype=np.int64),
-                table.loc[good, "healpix_id"].to_numpy(dtype=np.int64),
-                table.loc[good, "a0_median"].to_numpy(dtype=np.float64),
-                table.loc[good, "num_tracers_used"].to_numpy(dtype=np.float64),
-            )
-
-
 def build_difference_map(map_a: np.ndarray, map_b: np.ndarray) -> np.ndarray:
     """Per-HEALPix-id difference; UNSEEN unless both maps have a real value."""
     difference = np.full(NPIX, hp.UNSEEN, dtype=np.float64)
@@ -130,19 +99,38 @@ def save_mollview(
     not OPT_TABLE_PATH.exists() or not FULL_TABLE_PATH.exists(),
     reason="Downloaded Gaia archive tables not found",
 )
-def test_full_sky_opt_diy():
-    """Rebuilding the full table with tge-opt-diy should reproduce the opt table."""
+def test_full_sky_opt_diy(tmp_path: Path):
+    """The CLI reconstruction from the full table should reproduce the opt table."""
     OUTPUT_DIR.mkdir(exist_ok=True)
 
     optimal_map = load_optimal_map()
-    rebuilt_map, rows_seen, rows_used = tge_opt.build_map_from_rows(
-        iter_full_table_chunks(),
-        max_level=MAX_LEVEL,
-        min_tracers=MIN_TRACERS,
+    rebuilt_fits = tmp_path / "rebuilt_map.fits"
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--input",
+            str(FULL_TABLE_PATH),
+            "--output",
+            str(rebuilt_fits),
+            "--max-level",
+            str(MAX_LEVEL),
+            "--min-tracers",
+            str(MIN_TRACERS),
+            "--value-column",
+            "a0_median",
+            "--status-column",
+            "status",
+            "--status-value",
+            str(GOOD_STATUS),
+            "--chunk-size",
+            "100000",
+        ],
+        check=True,
     )
+    rebuilt_map = hp.read_map(rebuilt_fits, nest=True, dtype=np.float64)
 
-    assert rows_seen > 0
-    assert rows_used > 0
+    assert rebuilt_fits.is_file()
     assert rebuilt_map.shape == optimal_map.shape == (NPIX,)
 
     optimal_coverage = np.mean(optimal_map != hp.UNSEEN)
