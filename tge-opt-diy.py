@@ -38,6 +38,7 @@ from astropy.table import Table
 
 
 MIN_LEVEL = 6
+MAX_LEVEL = 11
 DEFAULT_CHUNK_SIZE = 1_000_000
 DEFAULT_QUERY_BATCH_SIZE = 2_000
 DEFAULT_VALUE_COLUMN = "a0"
@@ -159,6 +160,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--status-column and --status-value can only be used with local --input")
     if args.max_level < MIN_LEVEL:
         raise ValueError(f"max-level must be >= {MIN_LEVEL}")
+    if args.max_level > MAX_LEVEL:
+        raise ValueError(f"max-level must be <= {MAX_LEVEL}")
     if args.chunk_size < 1:
         raise ValueError("chunk-size must be >= 1")
     if args.query_batch_size < 1:

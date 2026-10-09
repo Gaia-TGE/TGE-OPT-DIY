@@ -1,120 +1,133 @@
-# build_variable_resolution_hpx_map.py
+# TGE-OPT-DIY
 
-Build a variable-resolution HEALPix map in nested indexing from either:
-
-- A local CSV or CSV.GZ table (streamed in chunks)
-- A Gaia TAP cone query against gaiadr3.total_galactic_extinction_map
-
-Script path: scripts/build_variable_resolution_hpx_map.py
-
-## What this script does
-
-The map-building logic is the same in both modes:
-
-1. Fill the base map from level 6 values.
-2. For each finer level L from 7 to max-level, keep child pixels that satisfy the tracer threshold.
-3. Apply a finer-level replacement only for parents where all 4 children are valid.
-
-This preserves coarse values where finer data are incomplete.
-
-## Modes
-
-### 1) Local file mode
-
-Use --input with a single CSV or CSV.GZ table.
-
-- Reads only required columns.
-- Streams rows in chunks to control memory usage.
-- Works with comment-prefixed metadata blocks before the true CSV header.
-
-Required content in the table (column names can be overridden):
-
-- healpix_level
-- healpix_id
-- a0
-- num_tracers_used
-
-### 2) Gaia cone mode
-
-Use --l, --b, and --rad (all required together, and mutually exclusive with --input).
-
-- Queries Gaia TAP sync endpoint in batches of HEALPix IDs.
-- Buffers the query cone by about one max-resolution pixel, then masks the final output back to the exact cone.
-- Enforces hard radius cap: rad <= 30 deg.
+`tge-opt-diy.py` builds a variable-resolution HEALPix extinction map from
+either a local CSV/CSV.GZ table or a Gaia TAP cone query. It is a standalone
+command-line script; run it directly with Python from the repository root.
 
 ## Installation
 
-From repo root:
+Requires Python 3.10 or newer.
 
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r scripts/requirements_build_variable_resolution_hpx_map.txt
+```bash
+pip install -r requirements.txt
+```
 
-## Usage
+## How map construction works
 
-### Local CSV.GZ example
+The output is a full-sky map at the requested maximum HEALPix level, using
+nested pixel ordering. Level 6 values provide the coarse fallback. At finer
+levels, a pixel is eligible when its tracer count is at least `--min-tracers`.
+A coarser value is replaced by finer-resolution values only when all four
+immediate child pixels pass that threshold. If the finer data are incomplete,
+the coarser value is retained.
 
-./.venv/bin/python scripts/build_variable_resolution_hpx_map.py \
-  --input scripts/TotalGalacticExtinctionMap_001.csv.gz \
-  --output TGE_local_level9.fits \
-  --max-level 9 \
+The map-building algorithm is shared by local-file and Gaia TAP input.
+
+## Input modes
+
+### Local CSV or CSV.GZ
+
+Use `--input` to read one local table. The script streams the file in chunks
+and reads only the requested columns. Blank lines and comment lines beginning
+with `#` before the CSV header are ignored.
+
+By default, the table must contain these columns:
+
+- `healpix_level`
+- `healpix_id`
+- `a0`
+- `num_tracers_used`
+
+Column names can be changed with `--level-column`, `--id-column`,
+`--value-column`, and `--tracer-column`. To filter rows by a numeric status
+field, provide both `--status-column` and `--status-value`; only rows whose
+status equals the requested value are used.
+
+Example using the sample table included in this repository:
+
+```bash
+python tge-opt-diy.py \
+  --input samples/example_level8.csv.gz \
+  --output TGE_local_level8.fits \
+  --max-level 8 \
   --min-tracers 3
+```
 
-### Gaia cone example
+### Gaia TAP cone query
 
-./.venv/bin/python scripts/build_variable_resolution_hpx_map.py \
+Use `--l`, `--b`, and `--rad` together to query a Galactic cone. These
+arguments cannot be combined with `--input`. The cone radius must be greater
+than zero and no more than 30 degrees.
+
+The query region is buffered by approximately one maximum-resolution pixel
+so boundary pixels can be retrieved. The final map is masked to the requested
+cone.
+
+Example:
+
+```bash
+python tge-opt-diy.py \
   --l 15 \
   --b 10 \
   --rad 10 \
+  --output TGE_l15_b10_rad10_level9_mintr5.fits \
   --max-level 9 \
-  --min-tracers 5 \
-  --output TGE_l15_b10_rad10_level9_mintr5.fits
+  --min-tracers 5
+```
 
-## Arguments
+## Command-line arguments
 
-Required:
+Required in either mode:
 
-- --output: output FITS path
-- --max-level: maximum HEALPix level in output map (must be >= 6)
-- --min-tracers: minimum tracer count for child pixels at levels > 6
+- `--output`: destination FITS file; parent directories are created if needed.
+- `--max-level`: maximum HEALPix level, from 6 upward.
+- `--min-tracers`: minimum tracer count for finer-resolution pixels to be
+  eligible.
 
-Mode selection:
+Choose exactly one input mode:
 
-- Local mode: --input
-- Gaia mode: --l, --b, --rad
+- Local: `--input PATH`
+- Gaia TAP: `--l LONGITUDE --b LATITUDE --rad DEGREES`
 
 Optional:
 
-- --value-column (default: a0)
-- --tracer-column (default: num_tracers_used)
-- --id-column (default: healpix_id)
-- --level-column (default: healpix_level)
-- --chunk-size (default: 1000000)
-- --query-batch-size (default: 2000)
-- --encoding (default: utf-8)
-- --status-column and --status-value (optional pair for filtering local input rows by a numeric status value)
-- --tap-url (default: https://gea.esac.esa.int/tap-server/tap/sync)
-- --gaia-table (default: gaiadr3.total_galactic_extinction_map)
+- `--value-column` (default `a0`)
+- `--tracer-column` (default `num_tracers_used`)
+- `--id-column` (default `healpix_id`)
+- `--level-column` (default `healpix_level`)
+- `--status-column` and `--status-value`: optional pair for numeric status
+  filtering; local input only.
+- `--chunk-size` (default `1000000`): rows per local-file chunk.
+- `--query-batch-size` (default `2000`): HEALPix IDs per Gaia TAP request.
+- `--encoding` (default `utf-8`): local input text encoding.
+- `--tap-url` (default
+  `https://gea.esac.esa.int/tap-server/tap/sync`): Gaia TAP sync endpoint.
+- `--gaia-table` (default `gaiadr3.total_galactic_extinction_map`): Gaia
+  table to query.
 
-## Output
+Run `python tge-opt-diy.py --help` for the CLI help text.
 
-- FITS map in nested HEALPix indexing.
-- Coordinate flag is C (equatorial) in the written FITS metadata.
-- Pixels outside the exact Gaia cone are set to UNSEEN in Gaia mode.
+## Output and validation
 
-## Validation and errors
+The output is a FITS HEALPix map in nested ordering with the coordinate
+metadata set to `C` (equatorial). For Gaia cone queries, pixels outside the
+cone mask are set to HEALPix `UNSEEN`.
 
-The script fails fast for common issues:
+The script checks that:
 
-- Mixed mode usage (both --input and cone args)
-- Partial cone args (only some of --l/--b/--rad)
-- rad <= 0 or rad > 30
-- max-level < 6
-- Non-integer or out-of-range healpix_id/healpix_level values
-- Missing required columns
+- Exactly one valid input mode is selected.
+- Cone parameters are complete and the radius is within its allowed range.
+- `--max-level` is at least 6 and at most 11, and chunk/batch sizes are positive.
+- Optional status-filter arguments are supplied together and used only with
+  local input.
+- Required input columns exist, HEALPix levels and IDs are whole numbers, and
+  IDs are in range for their level.
 
-## Performance notes
+For local input, rows with levels below 6 or above `--max-level` are ignored.
+Malformed or inaccessible files, missing columns, non-integer HEALPix indices,
+and out-of-range pixel IDs produce an error. Rows whose map values or tracer
+counts are not finite are not used in map construction.
 
-- Prefer larger --chunk-size for faster local reads when memory allows.
-- Reduce --chunk-size on memory-constrained systems.
-- --query-batch-size controls HEALPix IDs per TAP request and helps keep remote queries stable.
+For large local tables, increase `--chunk-size` if memory allows. For Gaia
+queries, `--query-batch-size` controls the number of pixel IDs sent per TAP
+request.

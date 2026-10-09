@@ -1,0 +1,6 @@
+astropy
+healpy
+matplotlib
+numpy
+pandas
+pytest
