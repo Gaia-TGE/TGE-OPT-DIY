@@ -13,7 +13,7 @@ tge_opt_diy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tge_opt_diy)
 
 build_from_rows = tge_opt_diy.build_map_from_rows
-finalize_map = tge_opt_diy.finalize_map
+finalise_map = tge_opt_diy.finalise_map
 MIN_LEVEL = tge_opt_diy.MIN_LEVEL
 import healpy as hp
 

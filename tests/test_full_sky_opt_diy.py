@@ -8,6 +8,7 @@ maps are built and compared id-for-id.
 
 import importlib.util
 from pathlib import Path
+from typing import Iterator
 
 import healpy as hp
 import matplotlib.pyplot as plt
@@ -22,10 +23,10 @@ tge_opt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tge_opt)
 
 
-OPT_TABLE_PATH = Path("/Users/djmarshall/Data/Gaia/DR3/TotalGalacticExtinctionMapOpt_001.csv.gz")
-FULL_TABLE_PATH = Path("/Users/djmarshall/Data/Gaia/DR3/TotalGalacticExtinctionMap_001.csv.gz")
+OPT_TABLE_PATH = Path("/Users/djmarshall/Data/Gaia/DR4/tge-opt-table.csv.gz")
+FULL_TABLE_PATH = Path("/Users/djmarshall/Data/Gaia/DR4/tge-full-table.csv.gz")
 MAX_LEVEL = 9
-MIN_TRACERS = 10.0
+MIN_TRACERS = 4
 NSIDE = hp.order2nside(MAX_LEVEL)
 NPIX = hp.nside2npix(NSIDE)
 OUTPUT_DIR = Path(__file__).parent.parent / "full_sky_opt_diy_plots"
@@ -33,68 +34,60 @@ GOOD_STATUS = 0  # "Exit status for TGE": 0 means a real measurement is present.
 
 
 def load_optimal_map() -> np.ndarray:
-    """Flatten the archive's pre-built optimal table into a dense level-9 map.
+    """Flatten the archive's pre-built optimal CSV.GZ table into a dense map.
 
     The opt table already stores one row per individual level-9 pixel (its
     optimum_hpx_level is metadata about which aggregation level produced that
-    pixel's value, not a coarser id needing block expansion), so this is a
-    direct one-to-one assignment.
+    pixel's value, not a coarser id needing block expansion). Read it in chunks
+    to avoid holding the complete table in memory.
     """
-    table = pd.read_csv(OPT_TABLE_PATH, comment="#")
-    good = (table["status"] == GOOD_STATUS).to_numpy()
-
-    ids = table["healpix_id"].to_numpy(dtype=np.int64)[good]
-    values = table["a0"].to_numpy(dtype=np.float64)[good]
-
     full_map = np.full(NPIX, hp.UNSEEN, dtype=np.float64)
-    full_map[ids] = values
+    with tge_opt.open_text_input(OPT_TABLE_PATH, encoding="utf-8") as stream:
+        columns = tge_opt.read_table_header(stream)
+        reader = pd.read_csv(
+            stream,
+            comment="#",
+            header=None,
+            names=columns,
+            usecols=["status", "healpix_id", "a0_median"],
+            chunksize=100_000,
+            low_memory=False,
+        )
+
+        for table in reader:
+            good = table["status"] == GOOD_STATUS
+            ids = table.loc[good, "healpix_id"].to_numpy(dtype=np.int64)
+            values = table.loc[good, "a0_median"].to_numpy(dtype=np.float64)
+            full_map[ids] = values
+
     return full_map
 
 
-def load_full_table_rows() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return the raw hierarchical table's (levels, ids, vals, tracers) arrays."""
-    table = pd.read_csv(FULL_TABLE_PATH, comment="#")
-    good = (table["status"] == GOOD_STATUS).to_numpy()
-
-    levels = table["healpix_level"].to_numpy(dtype=np.int64)[good]
-    ids = table["healpix_id"].to_numpy(dtype=np.int64)[good]
-    values = table["a0"].to_numpy(dtype=np.float64)[good]
-    tracers = table["num_tracers_used"].to_numpy(dtype=np.float64)[good]
-    return levels, ids, values, tracers
-
-
-def verify_base_level_and_tracer_gating(
-    levels: np.ndarray,
-    ids: np.ndarray,
-    values: np.ndarray,
-    tracers: np.ndarray,
-    rebuilt_map: np.ndarray,
-) -> None:
-    """Report level-6 coverage and check the finer-level gating diagnostics."""
-    base = levels == tge_opt.MIN_LEVEL
-    base_group_size = 4 ** (MAX_LEVEL - tge_opt.MIN_LEVEL)
-    base_starts = ids[base] * base_group_size
-    covered = rebuilt_map[base_starts] != hp.UNSEEN
-    print(f"level-6 rows reflected in rebuilt map: {covered.mean():.4%}")
-
-    for level in range(tge_opt.MIN_LEVEL + 1, MAX_LEVEL + 1):
-        below_threshold = (levels == level) & (tracers <= MIN_TRACERS)
-        if not np.any(below_threshold):
-            continue
-        group_size = 4 ** (MAX_LEVEL - level)
-        starts = ids[below_threshold] * group_size
-        own_value = values[below_threshold]
-        # A coincidental match is expected sometimes: extinction is spatially
-        # smooth, so a rejected row's own a0 can sit close to the coarser
-        # fallback value it was correctly replaced by. This is a diagnostic,
-        # not a strict check (that lives in test_algorithm.py with synthetic,
-        # collision-free data).
-        matches_own_value = np.isclose(rebuilt_map[starts], own_value, atol=1e-4)
-        print(
-            f"level-{level} rows below min_tracers still matching their own (rejected) "
-            f"value: {matches_own_value.mean():.4%} of {below_threshold.sum()} "
-            "(expected to be small; spatial smoothness can cause rare coincidences)"
+def iter_full_table_chunks() -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Yield valid full-table rows in chunks without loading the whole file."""
+    with tge_opt.open_text_input(FULL_TABLE_PATH, encoding="utf-8") as stream:
+        columns = tge_opt.read_table_header(stream)
+        reader = pd.read_csv(
+            stream,
+            comment="#",
+            header=None,
+            names=columns,
+            usecols=["status", "healpix_level", "healpix_id", "a0_median", "num_tracers_used"],
+            chunksize=100_000,
+            low_memory=False,
         )
+
+        for table in reader:
+            good = table["status"] == GOOD_STATUS
+            if not good.any():
+                continue
+
+            yield (
+                table.loc[good, "healpix_level"].to_numpy(dtype=np.int64),
+                table.loc[good, "healpix_id"].to_numpy(dtype=np.int64),
+                table.loc[good, "a0_median"].to_numpy(dtype=np.float64),
+                table.loc[good, "num_tracers_used"].to_numpy(dtype=np.float64),
+            )
 
 
 def build_difference_map(map_a: np.ndarray, map_b: np.ndarray) -> np.ndarray:
@@ -142,9 +135,8 @@ def test_full_sky_opt_diy():
     OUTPUT_DIR.mkdir(exist_ok=True)
 
     optimal_map = load_optimal_map()
-    levels, ids, values, tracers = load_full_table_rows()
     rebuilt_map, rows_seen, rows_used = tge_opt.build_map_from_rows(
-        iter([(levels, ids, values, tracers)]),
+        iter_full_table_chunks(),
         max_level=MAX_LEVEL,
         min_tracers=MIN_TRACERS,
     )
@@ -162,8 +154,6 @@ def test_full_sky_opt_diy():
         optimal_map != hp.UNSEEN,
         err_msg="Rebuilt and optimal maps have different coverage",
     )
-
-    verify_base_level_and_tracer_gating(levels, ids, values, tracers, rebuilt_map)
 
     difference_map = build_difference_map(optimal_map, rebuilt_map)
     valid = difference_map != hp.UNSEEN
