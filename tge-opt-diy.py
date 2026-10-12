@@ -1,22 +1,9 @@
 #!/usr/bin/env python3
-"""Build a variable-resolution HEALPix map from local CSV/GZ or Gaia TAP.
+"""Create a HEALPix extinction map from a local table or Gaia TAP.
 
-Local mode streams a large CSV or CSV.GZ file in chunks and only reads the
-columns needed for map construction.
-
-Remote mode accepts a Galactic cone (l, b, radius) and queries
-gaiadr3.total_galactic_extinction_map through the Gaia TAP sync endpoint.
-The cone query is buffered by roughly one max-resolution pixel so boundary
-pixels can still be refined, then the final map is masked back to the exact
-cone.
-
-The hierarchical logic is the same in both modes:
-1. Fill the output map using level 6 values.
-2. For each finer level L (7..max), accept child pixels that meet the tracer
-   threshold.
-3. Use finer-resolution values only when all four finer-resolution elements
-   covering a coarser pixel meet the tracer requirement; otherwise retain the
-   coarser value.
+Local mode reads a CSV or CSV.GZ file in chunks. Remote mode queries Gaia
+within a Galactic cone. Both modes build the map from coarse to fine pixels,
+using finer values only when their tracer counts meet the requested threshold.
 """
 
 from __future__ import annotations
@@ -41,7 +28,7 @@ MIN_LEVEL = 6
 MAX_LEVEL = 11
 DEFAULT_CHUNK_SIZE = 1_000_000
 DEFAULT_QUERY_BATCH_SIZE = 2_000
-DEFAULT_VALUE_COLUMN = "a0"
+DEFAULT_VALUE_COLUMN = "a0_median"
 DEFAULT_TRACER_COLUMN = "num_tracers_used"
 DEFAULT_ID_COLUMN = "healpix_id"
 DEFAULT_LEVEL_COLUMN = "healpix_level"
@@ -51,7 +38,7 @@ MAX_REMOTE_RADIUS_DEG = 30.0
 
 
 def parse_args() -> argparse.Namespace:
-    """Parse command-line arguments for both local and remote modes."""
+    """Read the command-line options."""
     parser = argparse.ArgumentParser(
         description=(
             "Create a variable-resolution HEALPix map from a local CSV/CSV.GZ file "
@@ -144,7 +131,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def validate_args(args: argparse.Namespace) -> None:
-    """Validate command-line arguments for consistency and correctness."""
+    """Check that the command-line options form a valid local or remote run."""
     use_cone = any(value is not None for value in (args.l, args.b, args.rad))
     if use_cone and not all(value is not None for value in (args.l, args.b, args.rad)):
         raise ValueError("--l, --b, and --rad must be provided together")
@@ -175,7 +162,7 @@ def validate_args(args: argparse.Namespace) -> None:
 
 
 def open_text_input(path: Path, encoding: str) -> TextIO:
-    """Open a local CSV or CSV.GZ file in text mode."""
+    """Open a plain or gzipped text file."""
     try:
         if path.suffix == ".gz":
             return gzip.open(path, "rt", encoding=encoding, errors="replace", newline="")
@@ -189,12 +176,12 @@ def open_text_input(path: Path, encoding: str) -> TextIO:
 
 
 def parse_csv_header_line(line: str) -> list[str]:
-    """Parse a single CSV header line into column names, stripping whitespace."""
+    """Split a CSV header line into column names."""
     return [cell.strip() for cell in next(csv.reader([line]))]
 
 
 def read_table_header(stream: TextIO) -> list[str]:
-    """Find and parse the CSV header line, skipping blank/comment lines."""
+    """Find the first non-comment line and read it as the CSV header."""
     try:
         for line in stream:
             stripped = line.strip()
@@ -209,7 +196,7 @@ def read_table_header(stream: TextIO) -> list[str]:
 
 
 def find_col(cols: list[str], name: str) -> str:
-    """Return the actual (original-case) column name matching `name`, case-insensitively."""
+    """Find a column name without regard to letter case."""
     folded = {col.casefold(): col for col in cols}
     key = name.casefold()
     if key not in folded:
@@ -218,7 +205,7 @@ def find_col(cols: list[str], name: str) -> str:
 
 
 def _check_and_convert_healpix_indices(levels: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Cast level/id columns to int64, raising ValueError if any value isn't a whole number."""
+    """Check that levels and pixel IDs are whole numbers, then return integers."""
     level_int = levels.astype(np.int64)
     id_int = ids.astype(np.int64)
     integral = (levels == level_int) & (ids == id_int)
@@ -233,7 +220,7 @@ def _check_and_convert_healpix_indices(levels: np.ndarray, ids: np.ndarray) -> t
 
 
 def exact_cone_mask_c_frame(nside: int, l_deg: float, b_deg: float, rad_deg: float) -> np.ndarray:
-    """Boolean mask (equatorial frame, nested order) of pixels within the exact cone."""
+    """Mark nested equatorial pixels inside the requested Galactic cone."""
     rot = hp.Rotator(coord=["G", "C"])
     ra_deg, dec_deg = rot(l_deg, b_deg, lonlat=True)
     vec = hp.ang2vec(ra_deg, dec_deg, lonlat=True)
@@ -250,7 +237,7 @@ def fetch_gaia_rows(
     ids: np.ndarray,
     columns: list[str],
 ) -> Table:
-    """Query Gaia TAP for rows at a given level with the given HEALPix ids."""
+    """Fetch Gaia table rows for the given level and pixel IDs."""
     if len(ids) == 0:
         return Table()
 
@@ -278,7 +265,12 @@ def fetch_gaia_rows(
         with urlopen(request, timeout=120) as response:
             data = response.read()
     except HTTPError as exc:
-        raise RuntimeError(f"Gaia TAP query failed for level {level}: HTTP {exc.code} {exc.reason}") from exc
+        body = exc.read().decode("utf-8", errors="replace")
+        if len(body) > 1500:
+            body = body[:300] + "\n...\n" + body[-1200:]
+        raise RuntimeError(
+            f"Gaia TAP query failed for level {level}: HTTP {exc.code} {exc.reason}\n{body}"
+        ) from exc
     except URLError as exc:
         raise RuntimeError(f"Gaia TAP query failed for level {level}: {exc.reason}") from exc
 
@@ -302,7 +294,7 @@ def gaia_rows(
     value_column: str,
     tracer_column: str,
 ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
-    """Query Gaia TAP for all pixels in a Galactic cone, yielding (levels, ids, vals, tracers) batches."""
+    """Query Gaia for cone pixels and yield batches of levels, IDs, values and tracer counts."""
     rot = hp.Rotator(coord=["G", "C"])
     ra_deg, dec_deg = rot(l_deg, b_deg, lonlat=True)
     cone_vec = hp.ang2vec(ra_deg, dec_deg, lonlat=True)
@@ -361,7 +353,7 @@ def stream_local_chunks(
     status_col: str | None = None,
     status_value: float | None = None,
 ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
-    """Stream a CSV/GZ file in chunks, yielding (levels, ids, values, tracers) arrays."""
+    """Read a CSV or CSV.GZ file in chunks and yield its map columns as arrays."""
     if (status_col is None) != (status_value is None):
         raise ValueError("status_col and status_value must be provided together")
     try:
@@ -417,7 +409,7 @@ def stream_local_chunks(
 
 
 def init_level_maps(max_level: int) -> dict[int, np.ndarray]:
-    """Create empty (UNSEEN-filled) value maps for each level from MIN_LEVEL to max_level."""
+    """Create an empty value map for each HEALPix level."""
     return {
         level: np.full(hp.order2npix(level), hp.UNSEEN, dtype=np.float64)
         for level in range(MIN_LEVEL, max_level + 1)
@@ -425,7 +417,7 @@ def init_level_maps(max_level: int) -> dict[int, np.ndarray]:
 
 
 def init_tracer_maps(max_level: int) -> dict[int, np.ndarray]:
-    """Create zero-filled tracer-count maps for each level (0 fails any positive threshold)."""
+    """Create a zero-filled tracer-count map for each HEALPix level."""
     return {
         level: np.zeros(hp.order2npix(level), dtype=np.float64)
         for level in range(MIN_LEVEL, max_level + 1)
@@ -433,7 +425,7 @@ def init_tracer_maps(max_level: int) -> dict[int, np.ndarray]:
 
 
 def validate_ids(level: int, ids: np.ndarray) -> None:
-    """Raise ValueError if any pixel id is out of range for a HEALPix level."""
+    """Raise an error if a pixel ID is outside the given level's range."""
     npix_level = hp.order2npix(level)
     bad = (ids < 0) | (ids >= npix_level)
     if not np.any(bad):
@@ -454,11 +446,7 @@ def process_level(
     vals: np.ndarray,
     tracers: np.ndarray,
 ) -> None:
-    """Store raw values and tracer counts for one level, unconditionally (in-place).
-
-    Eligibility (tracers >= min_tracers) is decided later in finalise_map,
-    which needs every level's true tracer count to look one level ahead.
-    """
+    """Store finite values and tracer counts in the maps for one level."""
     finite = np.isfinite(vals) & np.isfinite(tracers)
     if np.any(finite):
         level_map[ids[finite]] = vals[finite].astype(np.float64)
@@ -470,10 +458,7 @@ def build_map_from_rows(
     max_level: int,
     min_tracers: float,
 ) -> tuple[np.ndarray, int, int]:
-    """Core map-building algorithm: process (levels, ids, vals, tracers) row chunks.
-
-    Returns (final_map, rows_seen, rows_used).
-    """
+    """Build the output map and return it with the numbers of rows seen and used."""
     level_maps = init_level_maps(max_level)
     tracer_maps = init_tracer_maps(max_level)
     rows_seen = 0
@@ -510,15 +495,7 @@ def finalise_map(
     min_tracers: float,
     max_level: int,
 ) -> np.ndarray:
-    """Construct the tracer-threshold map using native nested IDs.
-
-    Gaia's ``healpix_id`` values in these tables are nested IDs. A level-L
-    pixel therefore owns the contiguous max-level block beginning at
-    ``pixel * 4 ** (max_level - L)``; its four immediate children are the
-    contiguous IDs ``pixel * 4`` through ``pixel * 4 + 3``. Level 6 is the
-    unconditional fallback; refinement requires a tracer count at least equal
-    to the threshold.
-    """
+    """Fill the finest map, using coarser values where finer pixels fail the threshold."""
     npix_max = hp.order2npix(max_level)
     final_map = np.full(npix_max, hp.UNSEEN, dtype=np.float64)
 
@@ -550,7 +527,7 @@ def finalise_map(
 
 
 def main() -> None:
-    """Main entry point: parse args, validate, build map, write output."""
+    """Read options, build the map and save it as a FITS file."""
     args = parse_args()
     validate_args(args)
 

@@ -19,8 +19,9 @@ tge_opt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tge_opt)
 
 
-OPT_TABLE_PATH = Path("/Users/djmarshall/Data/Gaia/DR4/tge-opt-table.csv.gz")
-FULL_TABLE_PATH = Path("/Users/djmarshall/Data/Gaia/DR4/tge-full-table.csv.gz")
+DATA_DIR = Path(__file__).parent.parent / "data"
+OPT_TABLE_PATH = DATA_DIR / "tge-opt-table.csv.gz"
+FULL_TABLE_PATH = DATA_DIR / "tge-full-table.csv.gz"
 MAX_LEVEL = 9
 MIN_TRACERS = 4
 NSIDE = hp.order2nside(MAX_LEVEL)
@@ -32,9 +33,7 @@ GOOD_STATUS = 0  # "Exit status for TGE": 0 means a real measurement is present.
 def load_optimal_map() -> np.ndarray:
     """Flatten the archive's pre-built optimal CSV.GZ table into a dense map.
 
-    The opt table already stores one row per individual level-9 pixel (its
-    optimum_hpx_level is metadata about which aggregation level produced that
-    pixel's value, not a coarser id needing block expansion). Read it in chunks
+    The opt table stores one row per individual level-9 pixel . Read it in chunks
     to avoid holding the complete table in memory.
     """
     full_map = np.full(NPIX, hp.UNSEEN, dtype=np.float64)
@@ -60,9 +59,14 @@ def load_optimal_map() -> np.ndarray:
 
 
 def build_difference_map(map_a: np.ndarray, map_b: np.ndarray) -> np.ndarray:
-    """Per-HEALPix-id difference; UNSEEN unless both maps have a real value."""
-    difference = np.full(NPIX, hp.UNSEEN, dtype=np.float64)
-    valid = (map_a != hp.UNSEEN) & (map_b != hp.UNSEEN)
+    """Return differences only where both maps have finite, defined values."""
+    difference = np.full(map_a.shape, hp.UNSEEN, dtype=np.float64)
+    valid = (
+        np.isfinite(map_a)
+        & np.isfinite(map_b)
+        & (map_a != hp.UNSEEN)
+        & (map_b != hp.UNSEEN)
+    )
     difference[valid] = map_b[valid] - map_a[valid]
     return difference
 
@@ -81,7 +85,7 @@ def save_mollview(
     own auto-scaling."""
     plt.figure(figsize=(10, 6))
     hp.mollview(
-        values,
+        np.ma.masked_invalid(values),
         nest=True,
         coord=["C", "G"],
         cmap=cmap,
@@ -133,18 +137,20 @@ def test_full_sky_opt_diy(tmp_path: Path):
     assert rebuilt_fits.is_file()
     assert rebuilt_map.shape == optimal_map.shape == (NPIX,)
 
-    optimal_coverage = np.mean(optimal_map != hp.UNSEEN)
-    rebuilt_coverage = np.mean(rebuilt_map != hp.UNSEEN)
+    optimal_valid = np.isfinite(optimal_map) & (optimal_map != hp.UNSEEN)
+    rebuilt_valid = np.isfinite(rebuilt_map) & (rebuilt_map != hp.UNSEEN)
+    optimal_coverage = np.mean(optimal_valid)
+    rebuilt_coverage = np.mean(rebuilt_valid)
     print(f"\noptimal map coverage: {optimal_coverage:.4%} of the sky")
     print(f"rebuilt map coverage: {rebuilt_coverage:.4%} of the sky")
     np.testing.assert_array_equal(
-        rebuilt_map != hp.UNSEEN,
-        optimal_map != hp.UNSEEN,
+        rebuilt_valid,
+        optimal_valid,
         err_msg="Rebuilt and optimal maps have different coverage",
     )
 
     difference_map = build_difference_map(optimal_map, rebuilt_map)
-    valid = difference_map != hp.UNSEEN
+    valid = np.isfinite(difference_map) & (difference_map != hp.UNSEEN)
     assert valid.sum() > 0, "No overlapping pixels between the two maps"
 
     abs_diff = np.abs(difference_map[valid])
@@ -155,7 +161,7 @@ def test_full_sky_opt_diy(tmp_path: Path):
     print(f"\ncompared {valid.sum()} of {NPIX} pixels")
     print(f"mean |difference| = {mean_abs_diff:.6g}")
     print(f"max |difference| = {max_abs_diff:.6g}")
-    print(f"fraction matching within 0.01 mag = {fraction_matching:.4%}")
+    print(f"fraction matching exactly = {fraction_matching:.4%}")
 
     save_mollview(optimal_map, OUTPUT_DIR / "opt_table_map.png", "Opt table (archive)")
     save_mollview(
